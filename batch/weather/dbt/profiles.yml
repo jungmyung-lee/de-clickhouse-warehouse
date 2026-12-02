@@ -1,0 +1,18 @@
+# Connection to the ClickHouse container. No secrets here: the values come from
+# environment variables that docker-compose.yaml passes in from .env.
+weather:
+  target: dev
+  outputs:
+    dev:
+      type: clickhouse
+      driver: http
+      host: "{{ env_var('CLICKHOUSE_HOST', 'localhost') }}"
+      port: "{{ env_var('CLICKHOUSE_HTTP_PORT', '8123') | as_number }}"
+      user: "{{ env_var('CLICKHOUSE_USER') }}"
+      password: "{{ env_var('CLICKHOUSE_PASSWORD') }}"
+      # Default database for dbt's own bookkeeping. The models set their own (silver / gold).
+      schema: bronze
+      secure: false
+      threads: 2
+      connect_timeout: 30
+      send_receive_timeout: 300
