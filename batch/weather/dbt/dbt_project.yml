@@ -1,0 +1,26 @@
+name: weather_warehouse
+version: "1.0.0"
+config-version: 2
+
+# Connection settings live in profiles.yml (same folder).
+profile: weather
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+flags:
+  send_anonymous_usage_stats: false
+
+# Medallion layers. In ClickHouse a "schema" is a database, so these models land in
+# the silver and gold databases (see macros/generate_schema_name.sql).
+models:
+  weather_warehouse:
+    silver:
+      +schema: silver
+      +materialized: table
+    gold:
+      +schema: gold
+      +materialized: table

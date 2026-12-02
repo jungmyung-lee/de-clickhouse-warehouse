@@ -17,7 +17,7 @@ then transformed inside ClickHouse into a **Medallion Architecture**.
 
 | Pipeline | Source | Tooling | Status |
 |---|---|---|---|
-| Batch | Open-Meteo weather (historical + daily) | Airflow + dbt | bronze load done, dbt models *(coming)* |
+| Batch | Open-Meteo weather (historical + daily) | Airflow + dbt | done: Airflow loads bronze, then runs dbt for silver and gold |
 | Realtime | Public websocket feed | Apache NiFi | *(coming)* |
 
 Weather data by [Open-Meteo.com](https://open-meteo.com/) (licence CC BY 4.0), used for non-commercial learning purposes.
@@ -32,8 +32,9 @@ Weather data by [Open-Meteo.com](https://open-meteo.com/) (licence CC BY 4.0), u
 ├── clickhouse/init/           # SQL that creates the bronze / silver / gold databases
 └── batch/weather/
     ├── cities.csv             # the 10 cities to fetch
-    ├── dags/                  # Airflow DAGs: weather_bronze_dag.py, weather_common.py (helpers)
-    └── dbt/                   # dbt project: silver and gold models  (coming)
+    ├── dags/                  # Airflow DAG weather_bronze_dag.py and its helpers weather_common.py
+    ├── dbt/                   # dbt project: silver and gold models, tests
+    └── tests/                 # unit tests for the helpers (no Airflow, no network needed)
 ```
 
 ## Prerequisites
@@ -93,8 +94,15 @@ into `bronze.weather_hourly_raw`.
 - **Idempotent:** the table is a `ReplacingMergeTree` ordered by `(city, observed_at)`. Loading the same
   hour twice keeps the newest copy. Until ClickHouse merges the parts, read with `FINAL`.
 - **Metadata:** every row carries `_source`, `_batch_id` and `_ingested_at`.
+- **Same end date for every city:** the end date of each load is computed once per DAG run and shared by all
+  city tasks, so every city is loaded up to the same day.
+- **Retries for temporary API errors:** each request is tried up to 5 times with a growing wait
+  (5, 10, 20, 40 s; the `Retry-After` header is used for HTTP 429). HTTP 429/500/502/503/504, timeouts, connection
+  errors and empty answers count as temporary. Other errors (for example HTTP 400) fail at once. If a city still
+  fails, Airflow retries the task 3 more times (1 to 10 minutes apart).
 - **Friendly to the free API:** one request covers up to 31 days of one city, with a short pause between
-  requests (about 250 weighted calls for the full backfill, the free limit is 10,000 per day).
+  requests and at most 2 cities at a time (about 250 weighted calls for the full backfill, the free limit is
+  10,000 per day).
 
 Run it:
 
@@ -111,6 +119,91 @@ docker compose exec clickhouse sh -c 'clickhouse-client -u "$CLICKHOUSE_USER" --
 
 Run the DAG again and the counts stay the same.
 
+### What went wrong once, and the fix
+
+On 2026-12-02 the scheduled run failed for 7 of 10 cities while the other 3 loaded. The task logs showed that
+Open-Meteo itself was unstable for a few minutes: HTTP 500 (`Something went wrong`), answers that were not JSON,
+60-second read timeouts and a few HTTP 429. The DAG had two weaknesses:
+
+1. A single failed request failed the whole city task, so only the slow Airflow retries (1 to 10 minutes) could help.
+   Now each request retries on its own (see above).
+2. Every city task worked out its own end date from the clock. A task that started after midnight UTC could load
+   one day more than the others. Now one `plan_run` task computes the end date once and hands it to all cities.
+
+The cities that failed caught up by themselves on the next successful run, because the start date is derived from
+what bronze already holds. Nothing was lost or duplicated.
+
+## Batch pipeline: silver and gold (dbt)
+
+The dbt project in `batch/weather/dbt` turns the raw bronze rows into the two upper layers.
+dbt runs inside the Airflow image (`/opt/dbt_venv/bin/dbt`) and reads the ClickHouse settings from
+the environment, so no secrets are stored in the project.
+
+| Layer | Table | What it holds |
+|---|---|---|
+| Silver | `silver.weather_hourly` | One row per city and hour. Re-loaded duplicates removed (`FINAL`), clear column names with units, implausible values set to NULL, readable weather condition |
+| Gold | `gold.weather_daily` | One row per city and day: average, minimum and maximum temperature, rain total, rainy-day flag, humidity, wind, pressure, dominant condition |
+| Gold | `gold.weather_monthly` | One row per city and month, built from the daily table: averages, hottest and coldest day (`argMax` / `argMin`), rainy days |
+
+Build the models and run all tests:
+
+```bash
+docker compose exec -w /opt/airflow/dbt airflow-scheduler /opt/dbt_venv/bin/dbt debug
+docker compose exec -w /opt/airflow/dbt airflow-scheduler /opt/dbt_venv/bin/dbt build
+```
+
+`dbt debug` checks the connection. `dbt build` creates the tables in order (silver, then gold) and runs the
+tests right after each model.
+
+Tests:
+
+- Generic: `not_null` on the key columns, `accepted_values` for the rainy-day flag.
+- Singular (`tests/`): one row per city and hour in silver, values in plausible ranges, silver row count equals the
+  distinct bronze hours, daily hours between 1 and 24, daily min <= avg <= max, and the daily hours add up to the
+  silver rows.
+
+Look at the result:
+
+```bash
+docker compose exec clickhouse sh -c 'clickhouse-client -u "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --param_city=Seoul -q "SELECT city, month_start, avg_temperature_c, rainy_days, hottest_day FROM gold.weather_monthly WHERE city = {city:String} ORDER BY month_start"'
+```
+
+## Batch pipeline: Airflow runs dbt
+
+The same DAG, `weather_bronze_load`, runs dbt after the load, so one run refreshes all three layers:
+
+```text
+create_bronze_table -> plan_run -> load_city (one task per city) -> summarize -> dbt_build
+```
+
+- `plan_run` reads `cities.csv` and fixes the end date for the whole run.
+- `load_city` is a dynamic task mapping: one task per city, at most 2 at a time.
+- `dbt_build` runs `dbt build` (silver, gold and all tests) with `/opt/dbt_venv/bin/dbt`. It starts only when
+  **every** city loaded, so silver and gold never mix fresh and stale cities. If one city fails, `dbt_build` is
+  skipped (shown as `upstream_failed` in the UI); fix the cause and clear the failed task, and dbt follows.
+- A failed dbt model or test fails the task and the task log shows dbt's own output. dbt is retried once.
+- The DAG is called `weather_bronze_load` for historical reasons; it now covers the whole batch flow.
+
+Run it and check the last task:
+
+```bash
+docker compose exec airflow-scheduler airflow dags trigger weather_bronze_load
+docker compose exec airflow-scheduler airflow dags list-runs weather_bronze_load
+```
+
+A run is `success` only when every task, including `dbt_build`, succeeded. The Grid view in the UI shows each task.
+
+## Tests
+
+The helper functions (date planning, retry logic, response parsing, dbt call) have unit tests that need
+neither Airflow nor the network. From the repository root, with `requests` installed:
+
+```bash
+python3 -m unittest discover -s batch/weather/tests -v
+```
+
+dbt has its own tests, run by `dbt build` (see above).
+
 ## Troubleshooting
 
 - **`silver` or `gold` is missing:** the init SQL only runs when ClickHouse starts with an empty data volume.
@@ -126,10 +219,13 @@ Run the DAG again and the counts stay the same.
   docker compose up -d --force-recreate
   ```
 
+- **A city task failed with `Open-Meteo HTTP 5xx`, a timeout or `Expecting value`:** the API was unstable. The request
+  already retried 5 times; the Airflow task retries 3 more times. If it still fails, clear the failed task in the UI
+  (or trigger the DAG again). The next run loads whatever is missing, nothing is lost or duplicated.
+
 - **Port already in use:** another stack (for example the Stage 1/2 Airflow on 8080 or MinIO on 9000) is running.
   Stop it first with `docker compose down` in that project's folder.
 
 ## Next steps
 
-- dbt models for `silver` and `gold` *(coming)*
 - NiFi realtime pipeline *(coming)*

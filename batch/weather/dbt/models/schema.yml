@@ -1,0 +1,67 @@
+version: 2
+
+models:
+  - name: weather_hourly
+    description: >
+      Silver. Cleaned hourly weather, one row per city and hour (UTC). Duplicates from
+      re-loads are removed and implausible values are set to NULL.
+    columns:
+      - name: city
+        data_tests:
+          - not_null
+      - name: observed_at
+        description: Start of the hour, UTC.
+        data_tests:
+          - not_null
+      - name: observed_date
+        data_tests:
+          - not_null
+      - name: temperature_c
+        description: Air temperature at 2 m, degrees Celsius.
+      - name: apparent_temperature_c
+        description: Feels-like temperature, degrees Celsius.
+      - name: humidity_pct
+        description: Relative humidity at 2 m, percent.
+      - name: precipitation_mm
+        description: Rain, showers and snow of the preceding hour, millimetres.
+      - name: pressure_hpa
+        description: Air pressure at mean sea level, hPa.
+      - name: cloud_cover_pct
+        description: Total cloud cover, percent.
+      - name: wind_speed_kmh
+        description: Wind speed at 10 m, km/h.
+      - name: weather_code
+        description: WMO weather interpretation code.
+      - name: weather_condition
+        description: Readable description of weather_code.
+
+  - name: weather_daily
+    description: Gold. One row per city and day.
+    columns:
+      - name: city
+        data_tests:
+          - not_null
+      - name: observed_date
+        data_tests:
+          - not_null
+      - name: hours_with_data
+        description: Number of hours (1 to 24) behind the daily numbers.
+      - name: is_rainy_day
+        description: 1 when at least 1 mm of precipitation fell, otherwise 0.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+                quote: false
+
+  - name: weather_monthly
+    description: Gold. One row per city and month, built from weather_daily.
+    columns:
+      - name: city
+        data_tests:
+          - not_null
+      - name: month_start
+        data_tests:
+          - not_null
+      - name: rainy_days
+        description: Number of days with at least 1 mm of precipitation.

@@ -1,0 +1,20 @@
+version: 2
+
+sources:
+  - name: bronze
+    description: Raw data exactly as it was ingested by the Airflow DAG weather_bronze_load.
+    # In ClickHouse the "schema" of a source is its database.
+    schema: bronze
+    tables:
+      - name: weather_hourly_raw
+        description: >
+          Hourly Open-Meteo weather, one row per city and hour (UTC). A ReplacingMergeTree,
+          so an hour that was loaded twice can briefly exist twice until ClickHouse merges the
+          parts. Always read it with FINAL.
+        columns:
+          - name: city
+            data_tests:
+              - not_null
+          - name: observed_at
+            data_tests:
+              - not_null
