@@ -7,8 +7,13 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import os
+import subprocess
+import time
 from datetime import date, datetime, timedelta
+
+log = logging.getLogger(__name__)
 
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 BRONZE_TABLE = "bronze.weather_hourly_raw"
@@ -41,6 +46,19 @@ ARCHIVE_LAG_DAYS = 5
 OVERLAP_DAYS = 3
 # One request covers at most this many days (keeps responses small and retries cheap).
 CHUNK_DAYS = 31
+
+# Open-Meteo sometimes answers with HTTP 500/502/503/504, HTTP 429, an empty body or a timeout.
+# These are temporary, so one request is tried up to FETCH_ATTEMPTS times before the task fails.
+FETCH_ATTEMPTS = 5
+RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+BACKOFF_BASE_SECONDS = 5
+BACKOFF_MAX_SECONDS = 60
+RETRY_AFTER_MAX_SECONDS = 120
+
+# dbt lives in its own virtualenv inside the Airflow image (see Dockerfile).
+DBT_BIN = "/opt/dbt_venv/bin/dbt"
+DBT_PROJECT_DIR = "/opt/airflow/dbt"
+DBT_TIMEOUT_SECONDS = 30 * 60
 
 # Bronze = the data as it arrived, plus ingestion metadata (_source, _batch_id, _ingested_at).
 # ReplacingMergeTree keeps one row per (city, observed_at); the newest _ingested_at wins.
@@ -95,6 +113,12 @@ def read_cities(path: str) -> list[dict]:
 def archive_end_date(today: date, lag_days: int = ARCHIVE_LAG_DAYS) -> date:
     """Newest day the archive can be asked for."""
     return today - timedelta(days=lag_days)
+
+
+def plan_run(cities: list[dict], today: date, lag_days: int = ARCHIVE_LAG_DAYS) -> list[dict]:
+    """Give every city the same end date, so one DAG run loads all cities up to the same day."""
+    end = archive_end_date(today, lag_days).isoformat()
+    return [{**city, "end_date": end} for city in cities]
 
 
 def plan_window(
@@ -185,14 +209,71 @@ def to_json_each_row(rows: list[dict]) -> str:
 # --------------------------------------------------------------------------- I/O
 
 
-def fetch_archive(city: dict, start: date, end: date, timeout: int = 60) -> dict:
-    """Call the Open-Meteo archive API for one city and one date range."""
+class FatalFetchError(RuntimeError):
+    """A request that trying again cannot fix (for example HTTP 400: the parameters are wrong)."""
+
+
+def retry_delay_seconds(attempt: int, retry_after: float | None = None) -> float:
+    """Seconds to wait after failed attempt number `attempt` (1, 2, 3, ...).
+
+    The server's Retry-After header wins (capped); otherwise the wait doubles each time: 5, 10, 20, 40 ... up to 60.
+    """
+    if retry_after is not None:
+        return min(max(retry_after, 0), RETRY_AFTER_MAX_SECONDS)
+    return min(BACKOFF_BASE_SECONDS * 2 ** (attempt - 1), BACKOFF_MAX_SECONDS)
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Retry-After as seconds, or None when it is missing or not a plain number."""
+    try:
+        return float(value) if value is not None else None
+    except ValueError:
+        return None
+
+
+def fetch_archive(
+    city: dict,
+    start: date,
+    end: date,
+    timeout: int = 60,
+    attempts: int = FETCH_ATTEMPTS,
+    sleep=time.sleep,
+) -> dict:
+    """Call the Open-Meteo archive API for one city and one date range.
+
+    Temporary problems (HTTP 429/5xx, timeouts, connection errors, an empty or non-JSON body)
+    are retried with a growing wait. Other HTTP errors raise FatalFetchError at once.
+    """
     import requests  # imported here so the pure functions above need no extra package
 
-    response = requests.get(ARCHIVE_URL, params=build_params(city, start, end), timeout=timeout)
-    if response.status_code != 200:
-        raise RuntimeError(f"Open-Meteo HTTP {response.status_code}: {response.text[:300]}")
-    return response.json()
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        retry_after = None
+        try:
+            response = requests.get(ARCHIVE_URL, params=build_params(city, start, end), timeout=timeout)
+            if response.status_code == 200:
+                return response.json()  # ValueError when the body is empty or not JSON
+            message = f"Open-Meteo HTTP {response.status_code}: {response.text[:300]}"
+            if response.status_code not in RETRY_STATUS_CODES:
+                raise FatalFetchError(message)
+            retry_after = parse_retry_after(response.headers.get("Retry-After"))
+            last_error = RuntimeError(message)
+        except FatalFetchError:
+            raise
+        except (requests.exceptions.RequestException, ValueError) as error:
+            last_error = error
+
+        if attempt < attempts:
+            wait = retry_delay_seconds(attempt, retry_after)
+            log.warning(
+                "%s %s..%s: attempt %d/%d failed (%s); retrying in %.0f s",
+                city["city"], start, end, attempt, attempts, last_error, wait,
+            )
+            sleep(wait)
+
+    raise RuntimeError(
+        f"Open-Meteo still failing for {city['city']} {start}..{end} after {attempts} attempts: {last_error}"
+    ) from last_error
 
 
 def clickhouse_request(sql: str, *, body: str | None = None, params: dict | None = None, timeout: int = 120) -> str:
@@ -249,3 +330,32 @@ def insert_rows(rows: list[dict]) -> int:
         body=to_json_each_row(rows),
     )
     return len(rows)
+
+
+# --------------------------------------------------------------------------- dbt
+
+
+def dbt_command(subcommand: str = "build", dbt_bin: str = DBT_BIN, project_dir: str = DBT_PROJECT_DIR) -> list[str]:
+    return [dbt_bin, "--no-use-colors", subcommand, "--project-dir", project_dir, "--profiles-dir", project_dir]
+
+
+def run_dbt(
+    subcommand: str = "build",
+    dbt_bin: str = DBT_BIN,
+    project_dir: str = DBT_PROJECT_DIR,
+    runner=subprocess.run,
+) -> str:
+    """Run dbt, write its output to the task log and raise when it fails (a failed model or test counts)."""
+    result = runner(
+        dbt_command(subcommand, dbt_bin, project_dir),
+        cwd=project_dir,
+        capture_output=True,
+        text=True,
+        timeout=DBT_TIMEOUT_SECONDS,
+        check=False,
+    )
+    output = (result.stdout or "") + (result.stderr or "")
+    log.info("dbt %s output:\n%s", subcommand, output)
+    if result.returncode != 0:
+        raise RuntimeError(f"dbt {subcommand} failed with exit code {result.returncode}. Last lines:\n{output[-3000:]}")
+    return output
