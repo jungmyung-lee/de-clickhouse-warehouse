@@ -18,7 +18,7 @@ then transformed inside ClickHouse into a **Medallion Architecture**.
 | Pipeline | Source | Tooling | Status |
 |---|---|---|---|
 | Batch | Open-Meteo weather (historical + daily) | Airflow + dbt | done: Airflow loads bronze, then runs dbt for silver and gold |
-| Realtime | Public websocket feed | Apache NiFi | *(coming)* |
+| Realtime | Binance public trade stream (websocket) | Apache NiFi | in progress: tables and NiFi service ready, flow being built ([details](realtime/README.md)) |
 
 Weather data by [Open-Meteo.com](https://open-meteo.com/) (licence CC BY 4.0), used for non-commercial learning purposes.
 
@@ -26,10 +26,11 @@ Weather data by [Open-Meteo.com](https://open-meteo.com/) (licence CC BY 4.0), u
 
 ```text
 .
-├── docker-compose.yaml        # ClickHouse + Airflow (+ NiFi later)
+├── docker-compose.yaml        # ClickHouse + Airflow + NiFi
 ├── Dockerfile                 # Airflow image with dbt in its own virtualenv
 ├── .env.example               # placeholders only, copy to .env
-├── clickhouse/init/           # SQL that creates the bronze / silver / gold databases
+├── clickhouse/init/           # SQL that creates the medallion databases and the realtime trade tables
+├── realtime/                  # realtime pipeline guide (NiFi flow) and sample messages
 └── batch/weather/
     ├── cities.csv             # the 10 cities to fetch
     ├── dags/                  # Airflow DAG weather_bronze_dag.py and its helpers weather_common.py
@@ -54,6 +55,7 @@ Weather data by [Open-Meteo.com](https://open-meteo.com/) (licence CC BY 4.0), u
    - `FERNET_KEY`: generate one with
      `python3 -c "import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"`
    - `_AIRFLOW_WWW_USER_USERNAME` / `_AIRFLOW_WWW_USER_PASSWORD`: the Airflow web login.
+   - `NIFI_USER` / `NIFI_PASSWORD` / `NIFI_SENSITIVE_PROPS_KEY`: the NiFi web login (password and key: at least 12 characters).
 
 2. Start the stack (the first build takes a few minutes):
 
@@ -204,6 +206,13 @@ python3 -m unittest discover -s batch/weather/tests -v
 
 dbt has its own tests, run by `dbt build` (see above).
 
+## Realtime pipeline: NiFi
+
+Trades from the public Binance stream are read by Apache NiFi and loaded raw into `bronze.trades_raw`.
+ClickHouse materialized views turn them into `silver.trades` (one row per trade) and `gold.trades_1m`
+(one-minute candles) while the data arrives. The NiFi UI is at <https://localhost:8443/nifi>.
+Setup, the flow to build in the NiFi UI, checks and known limits are in [realtime/README.md](realtime/README.md).
+
 ## Troubleshooting
 
 - **`silver` or `gold` is missing:** the init SQL only runs when ClickHouse starts with an empty data volume.
@@ -228,4 +237,5 @@ dbt has its own tests, run by `dbt build` (see above).
 
 ## Next steps
 
-- NiFi realtime pipeline *(coming)*
+- Finish and verify the NiFi flow, then export it into the repository *(in progress)*
+- Final README with both pipelines and demo videos *(coming)*
