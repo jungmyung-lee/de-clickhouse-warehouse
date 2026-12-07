@@ -33,7 +33,7 @@ Weather data by [Open-Meteo.com](https://open-meteo.com/) (licence CC BY 4.0), u
 ├── realtime/                  # realtime pipeline guide (NiFi flow) and sample messages
 └── batch/weather/
     ├── cities.csv             # the 10 cities to fetch
-    ├── dags/                  # Airflow DAG weather_bronze_dag.py and its helpers weather_common.py
+    ├── dags/                  # Airflow DAG weather_bronze_dag.py and the weather_*.py modules it uses
     ├── dbt/                   # dbt project: silver and gold models, tests
     └── tests/                 # unit tests for the helpers (no Airflow, no network needed)
 ```
@@ -195,10 +195,25 @@ docker compose exec airflow-scheduler airflow dags list-runs weather_bronze_load
 
 A run is `success` only when every task, including `dbt_build`, succeeded. The Grid view in the UI shows each task.
 
+## Code layout of the batch pipeline
+
+The DAG file only wires tasks together. The work is split into small modules, one job each, in `batch/weather/dags/`:
+
+| File | Job |
+|---|---|
+| `weather_bronze_dag.py` | The Airflow DAG: tasks and their order, nothing else |
+| `weather_settings.py` | Every fixed value: URLs, table names, limits, retry numbers, the bronze table SQL |
+| `weather_planning.py` | Which cities and which days to load (pure date logic) |
+| `weather_api.py` | The Open-Meteo request, with retries for temporary errors |
+| `weather_rows.py` | Open-Meteo answer -> bronze rows (pure functions) |
+| `weather_clickhouse.py` | ClickHouse over HTTP: create the table, last loaded day, insert |
+| `weather_load.py` | Loads one city: pick the days, fetch chunk by chunk, insert |
+| `weather_dbt.py` | Runs `dbt build` |
+
 ## Tests
 
-The helper functions (date planning, retry logic, response parsing, dbt call) have unit tests that need
-neither Airflow nor the network. From the repository root, with `requests` installed:
+Each module has its own test file in `batch/weather/tests/` (date planning, retries, response parsing, one-city
+load, dbt call). They need neither Airflow nor the network. From the repository root, with `requests` installed:
 
 ```bash
 python3 -m unittest discover -s batch/weather/tests -v
