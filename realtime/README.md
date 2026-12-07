@@ -108,8 +108,9 @@ Controller Services -> **+**) and add `JettyWebSocketClient`:
 Enable it (lightning icon). The URI uses the combined stream, so every message looks like
 `{"stream":"btcusdt@trade","data":{...}}`; silver handles both that shape and the single-stream shape. Change
 the symbols in the URI as you like (lowercase). If port 9443 is blocked on your network, use port 443 instead.
-Leave **SSL Context Service** empty first; Binance has a certificate from a public authority. If the processor
-reports an SSL error, tell me the message and we add a truststore.
+Leave **SSL Context Service** empty: Binance has a certificate from a public authority, and the connection works
+without a truststore. Create this service first. The `WebSocket Client Controller Service` list in the processor
+only shows services that already exist, and it does not offer to create one.
 
 **b) `ConnectWebSocket`**
 
@@ -118,9 +119,9 @@ reports an SSL error, tell me the message and we add a truststore.
 | WebSocket Client ControllerService | the `JettyWebSocketClient` you just made |
 | WebSocket Client Id | `binance-trades` |
 
-Relationships: connect **text message** to `MergeContent`. Under Settings, auto-terminate `success`,
-`binary message`, `connected`, `disconnected`, and `failure` for now (look at it in the bulletin board if the
-connection does not come up).
+Relationships: connect **text message** to `MergeContent`. On the **Relationships** tab, auto-terminate `success`,
+`binary message`, `connected`, `disconnected`, and `failure` (look at the bulletin board if the connection does
+not come up).
 
 **c) `MergeContent`** (groups many messages into one insert, so ClickHouse gets a few large inserts instead of
 thousands of tiny ones)
@@ -154,7 +155,25 @@ batch is sent again; auto-terminate `Failure` and `No Retry` (or send them to a 
 
 **e) Start**
 
-Select all processors and press **Start**. Counts on the connections should move within seconds.
+Select all processors (click empty canvas, then Cmd+A or Ctrl+A) and press **Start**. Counts on the connections
+should move within seconds.
+
+**f) Save the flow in the repository**
+
+Select all three processors and click **Group** in the Operation panel (no parameter context). Name the group
+`binance-trades-to-clickhouse`. Right-click the group -> **Download flow definition** -> **With external
+services**. The file in this repository is `realtime/nifi/binance-trades-to-clickhouse.json`. NiFi leaves out
+sensitive values, so the file holds no password.
+
+## 5b. Import the saved flow instead of building it
+
+1. Start NiFi (section 4) and sign in.
+2. Add a Process Group (the process group icon in the top bar), choose **Browse** next to the name and select
+   `realtime/nifi/binance-trades-to-clickhouse.json`.
+3. Open the group. In **Controller Services** enable the `JettyWebSocketClient` service.
+4. Open `InvokeHTTP` and type your `CLICKHOUSE_PASSWORD` into **Request Password**. The file already holds the
+   user name `warehouse`; change **Request Username** if your `CLICKHOUSE_USER` is different.
+5. Start the group. Check the result with section 6.
 
 ## 6. Check that data arrives
 
@@ -170,6 +189,11 @@ Run the first command twice a few seconds apart: the count must grow.
 
 - **At least once.** If NiFi sends a batch again after a timeout, ClickHouse may have already stored it, so a few
   trades can appear twice in silver and in the minute that holds them. Bronze keeps the evidence.
-- **Binance closes a connection after 24 hours.** Check on the second day that rows are still arriving; if the
-  stream stopped, stop and start `ConnectWebSocket`.
+- **Binance closes a connection after 24 hours.** Whether `ConnectWebSocket` connects again on its own is checked
+  on the second day. Run this and look at `seconds_ago`; a few seconds means the stream is alive, hundreds mean it
+  stopped, and then stopping and starting `ConnectWebSocket` brings it back.
+
+  ```bash
+  docker compose exec clickhouse sh -c 'clickhouse-client -u "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" -q "SELECT max(ingested_at) AS last_trade, toUnixTimestamp(now()) - toUnixTimestamp(max(ingested_at)) AS seconds_ago FROM silver.trades"'
+  ```
 - **Gold states are not numbers.** Read `gold.trades_ohlcv_1m`, or use the `-Merge` functions on `gold.trades_1m`.

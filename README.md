@@ -18,7 +18,7 @@ then transformed inside ClickHouse into a **Medallion Architecture**.
 | Pipeline | Source | Tooling | Status |
 |---|---|---|---|
 | Batch | Open-Meteo weather (historical + daily) | Airflow + dbt | done: Airflow loads bronze, then runs dbt for silver and gold |
-| Realtime | Binance public trade stream (websocket) | Apache NiFi | in progress: tables and NiFi service ready, flow being built ([details](realtime/README.md)) |
+| Realtime | Binance public trade stream (websocket) | Apache NiFi | working: flow runs end to end and is saved in `realtime/nifi/` ([details](realtime/README.md)) |
 
 Weather data by [Open-Meteo.com](https://open-meteo.com/) (licence CC BY 4.0), used for non-commercial learning purposes.
 
@@ -30,7 +30,7 @@ Weather data by [Open-Meteo.com](https://open-meteo.com/) (licence CC BY 4.0), u
 ├── Dockerfile                 # Airflow image with dbt in its own virtualenv
 ├── .env.example               # placeholders only, copy to .env
 ├── clickhouse/init/           # SQL that creates the medallion databases and the realtime trade tables
-├── realtime/                  # realtime pipeline guide (NiFi flow) and sample messages
+├── realtime/                  # realtime pipeline guide, saved NiFi flow (nifi/) and sample messages
 └── batch/weather/
     ├── cities.csv             # the 10 cities to fetch
     ├── dags/                  # Airflow DAG weather_bronze_dag.py and the weather_*.py modules it uses
@@ -226,7 +226,7 @@ dbt has its own tests, run by `dbt build` (see above).
 Trades from the public Binance stream are read by Apache NiFi and loaded raw into `bronze.trades_raw`.
 ClickHouse materialized views turn them into `silver.trades` (one row per trade) and `gold.trades_1m`
 (one-minute candles) while the data arrives. The NiFi UI is at <https://localhost:8443/nifi>.
-Setup, the flow to build in the NiFi UI, checks and known limits are in [realtime/README.md](realtime/README.md).
+Setup, the flow (build it by hand or import `realtime/nifi/binance-trades-to-clickhouse.json`), checks and known limits are in [realtime/README.md](realtime/README.md).
 
 ## Troubleshooting
 
