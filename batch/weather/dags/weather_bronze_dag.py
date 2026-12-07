@@ -8,26 +8,30 @@
 * When every city loaded, `dbt build` refreshes silver and gold and runs the dbt tests.
   If one city failed, dbt is skipped, so silver and gold never mix fresh and stale cities.
 
+This file only wires the tasks together. The work itself lives in the weather_*.py modules next to it.
+
 Weather data by Open-Meteo.com (CC BY 4.0), used for non-commercial learning purposes.
 """
 from __future__ import annotations
 
 import logging
 import os
-import time
-import uuid
 from datetime import date, datetime, timedelta, timezone
 
 import pendulum
-import weather_common as wc
+import weather_clickhouse
+import weather_dbt
+import weather_load
+import weather_planning
+import weather_settings as cfg
 from airflow.sdk import dag, task
 
 log = logging.getLogger(__name__)
 
-CITIES_FILE = "/opt/airflow/data/cities.csv"
-DEFAULT_BACKFILL_START = "2026-01-01"
-# Pause between API calls: far below the free limit (600/min), but polite.
-THROTTLE_SECONDS = 0.5
+
+def backfill_start() -> date:
+    """First day to load for a city that has no data yet (env WEATHER_BACKFILL_START)."""
+    return date.fromisoformat(os.environ.get("WEATHER_BACKFILL_START", cfg.DEFAULT_BACKFILL_START))
 
 
 @dag(
@@ -49,38 +53,19 @@ THROTTLE_SECONDS = 0.5
 def weather_bronze_load():
     @task
     def create_bronze_table() -> None:
-        wc.create_bronze_table()
+        weather_clickhouse.create_bronze_table()
 
     @task
     def plan_run() -> list[dict]:
-        """Read the cities and fix the end date ONCE for the whole run.
-
-        Every city task gets the same `end_date`, even when a task is retried after midnight UTC.
-        """
+        """Read the cities and fix the end date ONCE for the whole run (every city task gets the same one)."""
         today = datetime.now(timezone.utc).date()
-        jobs = wc.plan_run(wc.read_cities(CITIES_FILE), today)
+        jobs = weather_planning.plan_run(weather_planning.read_cities(cfg.CITIES_FILE), today)
         log.info("loading %d cities up to %s", len(jobs), jobs[0]["end_date"])
         return jobs
 
     @task(max_active_tis_per_dag=2)
     def load_city(job: dict) -> dict:
-        city = {key: job[key] for key in ("city", "country", "latitude", "longitude")}
-        end = date.fromisoformat(job["end_date"])
-        backfill_start = date.fromisoformat(os.environ.get("WEATHER_BACKFILL_START", DEFAULT_BACKFILL_START))
-        window = wc.plan_window(wc.get_last_loaded_date(city["city"]), backfill_start, end)
-        if window is None:
-            log.info("%s: nothing to load", city["city"])
-            return {"city": city["city"], "rows": 0}
-
-        batch_id = uuid.uuid4().hex
-        total = 0
-        for chunk_start, chunk_end in wc.chunk_dates(*window):
-            payload = wc.fetch_archive(city, chunk_start, chunk_end)
-            rows = wc.rows_from_response(city, payload, batch_id)
-            total += wc.insert_rows(rows)
-            log.info("%s: %s..%s -> %d rows", city["city"], chunk_start, chunk_end, len(rows))
-            time.sleep(THROTTLE_SECONDS)
-        return {"city": city["city"], "from": window[0].isoformat(), "to": window[1].isoformat(), "rows": total}
+        return weather_load.load_city(job, backfill_start())
 
     @task
     def summarize(results: list[dict]) -> None:
@@ -91,7 +76,7 @@ def weather_bronze_load():
     # A failed dbt test is a data problem, not a temporary one: retry once, then show the failure.
     @task(retries=1, retry_delay=timedelta(minutes=1))
     def dbt_build() -> None:
-        wc.run_dbt("build")
+        weather_dbt.run_dbt("build")
 
     table_ready = create_bronze_table()
     jobs = plan_run()
