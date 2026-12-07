@@ -1,4 +1,4 @@
-# Stage 3 local stack: ClickHouse (warehouse) + Airflow (batch orchestration, runs dbt).
+# Stage 3 local stack: ClickHouse (warehouse) + Airflow (batch, runs dbt) + NiFi (realtime stream).
 #
 # Based on the official Airflow docker-compose file (CeleryExecutor), trimmed to what
 # this project needs. For local development only, not for production.
@@ -7,6 +7,7 @@
 #   8123  ClickHouse HTTP interface
 #   9002  ClickHouse native protocol (container port 9000)
 #   8081  Airflow UI  (8081 so it does not clash with the Stage 1/2 stack on 8080)
+#   8443  NiFi UI     (HTTPS, self-signed certificate: https://localhost:8443/nifi)
 ---
 x-airflow-common:
   &airflow-common
@@ -79,6 +80,32 @@ services:
       timeout: 5s
       retries: 5
     restart: always
+
+  nifi:
+    # Realtime ingestion: reads the Binance trade websocket and loads the raw messages into
+    # bronze.trades_raw through the ClickHouse HTTP interface. The flow itself is built in the
+    # NiFi UI, see realtime/README.md. The password must have at least 12 characters.
+    image: apache/nifi:2.11.0
+    environment:
+      SINGLE_USER_CREDENTIALS_USERNAME: ${NIFI_USER:?Set NIFI_USER in .env}
+      SINGLE_USER_CREDENTIALS_PASSWORD: ${NIFI_PASSWORD:?Set NIFI_PASSWORD in .env (12+ characters)}
+      # Encrypts secrets stored in the flow (for example the ClickHouse password). 12+ characters.
+      NIFI_SENSITIVE_PROPS_KEY: ${NIFI_SENSITIVE_PROPS_KEY:?Set NIFI_SENSITIVE_PROPS_KEY in .env (12+ characters)}
+      NIFI_WEB_HTTPS_PORT: '8443'
+      NIFI_WEB_PROXY_HOST: localhost:8443
+      # Keep NiFi small so it fits next to ClickHouse and Airflow on a laptop
+      NIFI_JVM_HEAP_INIT: 512m
+      NIFI_JVM_HEAP_MAX: 1g
+    ports:
+      - "8443:8443"
+    volumes:
+      # The flow lives in conf/, so it survives a container restart or recreate
+      - nifi-conf:/opt/nifi/nifi-current/conf
+      - nifi-state:/opt/nifi/nifi-current/state
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    restart: unless-stopped
 
   # Airflow's own metadata database (not the warehouse)
   postgres:
@@ -216,3 +243,5 @@ services:
 volumes:
   clickhouse-data:
   postgres-db-volume:
+  nifi-conf:
+  nifi-state:
